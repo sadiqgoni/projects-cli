@@ -1,0 +1,140 @@
+#!/bin/bash
+set -eu
+shopt -s nullglob
+
+registry=${PROJECTS_DIR:-"$HOME/Library/Application Support/Terminal Projects"}
+
+fail() {
+    printf 'projects: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: projects <command>
+
+  add, -a NAME [FOLDER]  Save a folder (defaults to the current one).
+  list, -l               Show saved projects with their numbers.
+  open, -o NAME|NUMBER   Open a saved project in VS Code.
+  here                   Open the current folder in VS Code.
+  status, -s [NAME]      Git status for one project, or all of them.
+  remove, -r NAME        Forget a project. The folder is not touched.
+  help                   Show this help.
+
+Anywhere a NAME is expected you can use the number from 'projects list'.
+
+Names use lowercase letters and digits, with hyphens or underscores allowed
+after the first character. The project list is stored locally in
+~/Library/Application Support/Terminal Projects (override with PROJECTS_DIR).
+EOF
+}
+
+check_name() {
+    [[ $1 =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Invalid project name '$1'. See 'projects help'."
+}
+
+get_project() {
+    local name=$1
+    if [[ $name =~ ^[0-9]+$ ]]; then
+        local numbered=("$registry"/*)
+        (( name >= 1 && name <= ${#numbered[@]} )) || fail "No project number $name. See 'projects list'."
+        name=${numbered[name-1]##*/}
+    fi
+    check_name "$name"
+    [[ -f $registry/$name ]] || fail "Unknown project '$name'. See 'projects list'."
+    IFS= read -r folder < "$registry/$name" || fail "Could not read the path for '$name'."
+}
+
+open_folder() {
+    [[ -d $1 ]] || fail "Folder is unavailable: $1"
+    if command -v code >/dev/null && code --new-window "$1"; then
+        return
+    fi
+    open -a 'Visual Studio Code' "$1"
+}
+
+show_status() {
+    local name=$1
+    get_project "$name"
+    printf '\n%s  %s\n' "$name" "$folder"
+    if [[ ! -d $folder ]]; then
+        printf 'Folder is unavailable. Update it with projects add %s FOLDER.\n' "$name" >&2
+        return 1
+    fi
+    GIT_OPTIONAL_LOCKS=0 git -C "$folder" status --short --branch
+}
+
+case ${1:-help} in
+    -o) set -- open "${@:2}" ;;
+    -l) set -- list "${@:2}" ;;
+    -s) set -- status "${@:2}" ;;
+    -a) set -- add "${@:2}" ;;
+    -r) set -- remove "${@:2}" ;;
+esac
+
+case ${1:-help} in
+    add)
+        [[ $# == 2 || $# == 3 ]] || fail 'Usage: projects add NAME [FOLDER]'
+        name=$2
+        check_name "$name"
+        folder=${3:-$PWD}
+        [[ $folder = /* ]] || folder=$PWD/$folder
+        # Keep trailing newlines through command substitution so we can reject them.
+        folder=$(cd -P -- "$folder" && printf '%s.' "$PWD") || fail "Cannot open folder '${3:-$PWD}'."
+        folder=${folder%.}
+        [[ $folder != *$'\n'* ]] || fail 'Folder paths cannot contain newlines.'
+        mkdir -p -- "$registry"
+        temp=$(mktemp "$registry/.project.XXXXXXXX")
+        trap 'rm -f -- "$temp"' EXIT
+        printf '%s\n' "$folder" > "$temp"
+        mv -f -- "$temp" "$registry/$name"
+        printf 'Saved %s  %s\n' "$name" "$folder"
+        ;;
+    list)
+        [[ $# == 1 ]] || fail 'Usage: projects list'
+        entries=("$registry"/*)
+        if [[ ${#entries[@]} == 0 ]]; then
+            printf 'No saved projects. Use projects add NAME [FOLDER].\n'
+        fi
+        index=0
+        for entry in ${entries[@]+"${entries[@]}"}; do
+            name=${entry##*/}
+            index=$((index + 1))
+            get_project "$name"
+            printf '%3d  %-32s %s\n' "$index" "$name" "$folder"
+        done
+        ;;
+    open)
+        [[ $# == 2 ]] || fail 'Usage: projects open NAME'
+        get_project "$2"
+        open_folder "$folder"
+        ;;
+    here)
+        [[ $# == 1 ]] || fail 'Usage: projects here'
+        open_folder "$PWD"
+        ;;
+    status)
+        [[ $# -le 2 ]] || fail 'Usage: projects status [NAME]'
+        if [[ $# == 2 ]]; then
+            show_status "$2"
+        else
+            entries=("$registry"/*)
+            if [[ ${#entries[@]} == 0 ]]; then
+                printf 'No saved projects. Use projects add NAME [FOLDER].\n'
+            fi
+            result=0
+            for entry in ${entries[@]+"${entries[@]}"}; do
+                show_status "${entry##*/}" || result=1
+            done
+            exit "$result"
+        fi
+        ;;
+    remove)
+        [[ $# == 2 ]] || fail 'Usage: projects remove NAME'
+        get_project "$2"
+        rm -- "$registry/$2"
+        printf 'Removed %s from the project list.\n' "$2"
+        ;;
+    help|-h|--help) usage ;;
+    *) fail "Unknown command '$1'. See 'projects help'." ;;
+esac
